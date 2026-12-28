@@ -107,9 +107,11 @@ For the full validation report—all 9 live `kind` tests, the 24-scenario benchm
       "[executor] kubectl rollout undo deployment/inference-service -n prod -> success",
       "[verifier] deployment/inference-service stable=True",
       "[consensus] status=SUCCESS_LIVE"
-    ]
+    ] 
   }
 }
+```
+</details>
 
 ---
 
@@ -189,7 +191,6 @@ The diagnosis is **deterministic**: the same evidence gives the same answer, wit
 | :--- | :--- |
 | `observe` / `approve` / `auto` | Live mode asks before changing anything by default |
 | Action and deployment allowlists | It can only do listed things to listed deployments |
-| Namespaced RBAC | A dedicated `remediator` ServiceAccount (`deploy/rbac.yaml`) |
 | Server-side dry run | Catches rejected changes before they happen |
 | Healthy check | Skips a restart if Kubernetes already recovered |
 | Verify and restore | Restores previous values when a change does not hold |
