@@ -5,7 +5,7 @@
 `Python` · `LangGraph` · `FastAPI` · `Kubernetes` · `scikit-learn` · `MLflow`
 
 > Kubernetes restarts what crashed. InfraMind asks **why** it crashed, rejects the fixes that would not work, applies a gated one, checks that it held, and undoes it if it did not.
-
+**[Full validation report → IMPACT.md](./IMPACT.md)**
 ---
 
 ## It's 3 a.m. and you're on call
