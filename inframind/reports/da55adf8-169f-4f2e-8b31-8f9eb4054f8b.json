@@ -1,0 +1,61 @@
+{
+  "incident_id": "da55adf8-169f-4f2e-8b31-8f9eb4054f8b",
+  "incident_declared": true,
+  "risk_score": 0.91,
+  "root_cause": "Bad deploy / code regression in inference-service | no related deploy",
+  "escalated": true,
+  "escalation_reason": "Low confidence in root cause diagnosis.",
+  "timestamps": {
+    "first_container_death": null,
+    "pipeline_started": 1798437349.5106723,
+    "report_written": 1798437355.5875182,
+    "verified": null
+  },
+  "seconds_start_to_verified": null,
+  "rca_report": {
+    "root_cause": "Bad deploy / code regression in inference-service | no related deploy",
+    "confidence": 0.109,
+    "margin_to_runner_up": 0.109,
+    "hypothesis_id": "H3",
+    "do_not_do": [
+      "restart_only (regression returns)"
+    ],
+    "k8s_gap": null,
+    "blast_radius": {
+      "victims": [],
+      "edges": {}
+    },
+    "blamed": [],
+    "patient_zero": null,
+    "evidence_for": [],
+    "evidence_against": [
+      "no deploy in the 60m before the first error"
+    ],
+    "ruled_out": [],
+    "causal_chain": {},
+    "timeline": {
+      "Deploy": "2026-12-28T05:55:49",
+      "Service Disruption": "2026-12-28T05:55:49"
+    },
+    "recommended_actions": [
+      {
+        "action": "rollback_deployment",
+        "target": "inference-service",
+        "rationale": "regression after deploy"
+      }
+    ],
+    "llm_assisted": null,
+    "trail": [
+      "[observation] scope=inference-service@prod window=60m symptoms=['K8s Warning Events', 'Pod Unhealthy / Restarting']",
+      "[observer] sources: metrics=[] stale=[] late_jobs=[]",
+      "[pattern] warning events: ['BackOff:pod/inference-service-7b69cb494d-mz74n', 'Failed:pod/inference-service-7b69cb494d-mz74n']",
+      "[pattern] unhealthy or restarted pods detected: ['inference-service-7b69cb494d-mz74n']",
+      "[risk] signals=['K8s Warning Events', 'Pod Unhealthy / Restarting'] -> risk=0.91",
+      "[collector] 3 pods, 23 k8s events, 18 evidence lines",
+      "[causal] order: Deploy@05:55 -> Service Disruption@05:55",
+      "[hypotheses] generated ['H3'] (others had no trigger evidence)"
+    ]
+  },
+  "opt_report": null,
+  "recovery_report": null
+}

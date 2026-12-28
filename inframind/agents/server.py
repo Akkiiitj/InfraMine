@@ -1,16 +1,18 @@
 import logging
 import os
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
 import requests
 import uvicorn
-from fastapi import BackgroundTasks, FastAPI
+from fastapi import BackgroundTasks, FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from agents import ops
 from agents.monitoring_agent.monitoring_subgraph import create_monitoring_subgraph
 from agents.optimization_agent.optimization_subgraph import create_optimization_subgraph
 from agents.orchestrator.cognitive_state import AtomicAction, ExecutionPlan
@@ -101,8 +103,8 @@ def build_initial_state(
     raw_signals: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Initialize CognitiveState using fixture or live cluster snapshot based on PIPELINE_MODE."""
-    if raw_signals is not None:
-        signals = raw_signals
+    if raw_signals is not None and _pipeline_mode() != "live":
+        signals = {k: v for k, v in raw_signals.items() if k != "approval"}
     elif _pipeline_mode() == "live":
         signals = ClusterAPI.snapshot(
             namespace=_target_namespace(),
@@ -238,6 +240,7 @@ def run_pipeline(incident_id: str, raw_signals: Optional[Dict[str, Any]] = None)
     _append_log("[Monitoring]", f"Pipeline started for incident {incident_id} (mode={_pipeline_mode()})")
 
     try:
+        started = time.time()
         graph = create_cognitive_graph()
         initial_state = build_initial_state(incident_id, raw_signals)
         final_state: Dict[str, Any] = dict(initial_state)
@@ -255,6 +258,7 @@ def run_pipeline(incident_id: str, raw_signals: Optional[Dict[str, Any]] = None)
                         pipeline_status["completed_stages"].append(stage_name)
                     pipeline_status["current_stage"] = next_stage
 
+        ops.on_run_complete(final_state, started)
         summary = _summarize_result(final_state)
         with _status_lock:
             _incident_states[incident_id] = final_state
@@ -350,15 +354,44 @@ def status():
         }
 
 
+def _request_target(raw_signals: Optional[Dict[str, Any]]) -> tuple[str, str]:
+    if raw_signals and _pipeline_mode() != "live":
+        ns = ((raw_signals.get("k8s") or {}).get("namespace") or _target_namespace())
+        svc = raw_signals.get("service") or _target_service()
+        return ns, svc
+    return _target_namespace(), _target_service()
+
+
 @app.post("/run")
 def trigger_pipeline(background_tasks: BackgroundTasks, request: Optional[RunRequest] = None):
     incident_id = request.incident_id if (request and request.incident_id) else str(uuid.uuid4())
     raw_signals = request.raw_signals if request else None
+    target = _request_target(raw_signals)
 
     with _status_lock:
+        if pipeline_status.get("status") in ("triggered", "running"):
+            return {
+                "message": "Pipeline already running",
+                "deduplicated": True,
+                "incident_id": pipeline_status.get("incident_id"),
+            }
+        active_id = pipeline_status.get("incident_id")
+        active_res = pipeline_status.get("result") or {}
+        if (
+            pipeline_status.get("status") == "done"
+            and active_id
+            and active_res.get("consensus_state") in ("awaiting_approval", "escalated")
+            and pipeline_status.get("target") == target
+        ):
+            return {
+                "message": "Incident already awaiting approval",
+                "deduplicated": True,
+                "incident_id": active_id,
+            }
         pipeline_status.update({
             "status": "triggered",
             "incident_id": incident_id,
+            "target": target,
             "current_stage": "monitoring_subgraph",
             "completed_stages": [],
             "logs": [],
@@ -370,12 +403,16 @@ def trigger_pipeline(background_tasks: BackgroundTasks, request: Optional[RunReq
 
     return {
         "message": "Pipeline triggered",
+        "deduplicated": False,
         "incident_id": incident_id,
     }
 
 
 @app.post("/approve/{incident_id}")
-def approve_incident(incident_id: str, request: ApprovalRequest):
+def approve_incident(incident_id: str, request: ApprovalRequest,
+                     x_approval_token: Optional[str] = Header(default=None)):
+    if not ops.check_token(x_approval_token):
+        raise HTTPException(401, "bad or missing X-Approval-Token")
     with _status_lock:
         state = _incident_states.get(incident_id)
         if state is None and pipeline_status.get("incident_id") != incident_id:
@@ -409,11 +446,15 @@ def approve_incident(incident_id: str, request: ApprovalRequest):
     )
 
     if state is not None and state.get("selected_plan") and not state.get("execution_success"):
+        if not ops.claim(incident_id):
+            raise HTTPException(409, "already approved")
+        state["raw_signals"] = {**state["raw_signals"], "approval": {"granted": True}}
         rec_graph = create_recovery_subgraph()
         rec_out = rec_graph.invoke(dict(state))
         if isinstance(rec_out, dict):
             state.update(rec_out)
             _record_stage_logs("recovery_subgraph", rec_out)
+            ops.on_run_complete(state)
         with _status_lock:
             if "recovery_subgraph" not in pipeline_status["completed_stages"]:
                 pipeline_status["completed_stages"].append("recovery_subgraph")
@@ -486,7 +527,9 @@ def optimize(request: IncidentRequest):
 
 
 @app.post("/recover")
-def recover(request: IncidentRequest):
+def recover(request: IncidentRequest, x_approval_token: Optional[str] = Header(default=None)):
+    if not ops.check_token(x_approval_token):
+        raise HTTPException(401, "bad or missing X-Approval-Token")
     try:
         graph = create_recovery_subgraph()
         state = build_initial_state(request.incident_id, request.raw_signals)
@@ -533,6 +576,9 @@ def predict(request: PredictRequest):
         "prediction": prediction,
         "source": "services.inference_service.app.models.dummy_model",
     }
+
+
+app.include_router(ops.build_router(trigger_pipeline, pipeline_status))
 
 
 if __name__ == "__main__":

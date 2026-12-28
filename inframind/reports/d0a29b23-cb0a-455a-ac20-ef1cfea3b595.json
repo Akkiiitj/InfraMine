@@ -1,0 +1,178 @@
+{
+  "incident_id": "d0a29b23-cb0a-455a-ac20-ef1cfea3b595",
+  "incident_declared": true,
+  "risk_score": 0.91,
+  "root_cause": "Configuration / secret / image error | misconfiguration on ['inference-service-7b69cb494d-mz74n', 'inference-service-5d4b64778-4bns2']",
+  "escalated": false,
+  "escalation_reason": null,
+  "timestamps": {
+    "first_container_death": null,
+    "pipeline_started": 1798437643.4179761,
+    "report_written": 1798437678.9292362,
+    "verified": 1798437678.9274874
+  },
+  "seconds_start_to_verified": 35.5,
+  "rca_report": {
+    "root_cause": "Configuration / secret / image error | misconfiguration on ['inference-service-7b69cb494d-mz74n', 'inference-service-5d4b64778-4bns2']",
+    "confidence": 0.87,
+    "margin_to_runner_up": 0.515,
+    "hypothesis_id": "H6",
+    "do_not_do": [
+      "restart_only (config still wrong)"
+    ],
+    "k8s_gap": null,
+    "blast_radius": {
+      "victims": [],
+      "edges": {}
+    },
+    "blamed": [
+      {
+        "name": "inference-service-7b69cb494d-mz74n"
+      },
+      {
+        "name": "inference-service-5d4b64778-4bns2",
+        "app": "inference-service",
+        "node": "inframind-lab-control-plane",
+        "version": "does-not-exist-1798437636",
+        "ready": false,
+        "restarts": 0,
+        "last_terminated": null,
+        "memory_limit": null
+      }
+    ],
+    "patient_zero": {
+      "pod": "inference-service-7b69cb494d-mz74n",
+      "ts": 1798437353.0
+    },
+    "evidence_for": [
+      "config errors on ['inference-service-7b69cb494d-mz74n', 'inference-service-5d4b64778-4bns2']",
+      "started right after a deploy"
+    ],
+    "evidence_against": [],
+    "ruled_out": [
+      {
+        "id": "H3",
+        "desc": "Bad deploy / code regression in inference-service",
+        "confidence": 0.355,
+        "why_not": [
+          "config/image errors explain this more specifically than a code regression"
+        ]
+      }
+    ],
+    "causal_chain": {},
+    "timeline": {
+      "Config Error": "2026-12-28T05:55:53",
+      "Deploy": "2026-12-28T06:00:37",
+      "Service Disruption": "2026-12-28T06:00:43"
+    },
+    "recommended_actions": [
+      {
+        "action": "rollback_config",
+        "target": "inference-service",
+        "rationale": "new image cannot be pulled"
+      }
+    ],
+    "llm_assisted": null,
+    "trail": [
+      "[observation] scope=inference-service@prod window=60m symptoms=['K8s Warning Events', 'Pod Unhealthy / Restarting']",
+      "[observer] sources: metrics=[] stale=[] late_jobs=[]",
+      "[pattern] warning events: ['BackOff:pod/inference-service-5d4b64778-4bns2', 'Failed:pod/inference-service-5d4b64778-4bns2']",
+      "[pattern] unhealthy or restarted pods detected: ['inference-service-5d4b64778-4bns2']",
+      "[risk] signals=['K8s Warning Events', 'Pod Unhealthy / Restarting'] -> risk=0.91",
+      "[collector] 3 pods, 33 k8s events, 34 evidence lines",
+      "[investigator] patient zero = inference-service-7b69cb494d-mz74n at 05:55",
+      "[causal] order: Config Error@05:55 -> Deploy@06:00 -> Service Disruption@06:00",
+      "[hypotheses] generated ['H3', 'H6'] (others had no trigger evidence)"
+    ]
+  },
+  "opt_report": {
+    "selected": "strat-full",
+    "why_selected": "all RCA actions, mitigate -> fix -> prevent",
+    "steps": [
+      {
+        "action": "rollback_config",
+        "target": "inference-service",
+        "phase": "fix",
+        "params": {},
+        "rationale": "new image cannot be pulled"
+      }
+    ],
+    "safety": 0.85,
+    "cost": 10.0,
+    "cost_breakdown": {
+      "infra": 4,
+      "downtime": 6.0
+    },
+    "p_relief": 0.8,
+    "eta_min": 3.0,
+    "recurrence_risk": "low",
+    "diagnosis_confidence": 0.87,
+    "safety_notes": [],
+    "amendments": [],
+    "rejected": [
+      {
+        "id": "strat-k8s-default",
+        "steps": [
+          "scale_out->inference-service"
+        ],
+        "why": "lower utility (-98.8 vs 58.0)"
+      }
+    ],
+    "then_consider": [],
+    "success_criteria": "pods start without config errors",
+    "abort_if": "same error after fix -> wrong key or secret",
+    "k8s_gap": null,
+    "do_not_do": [
+      "restart_only (config still wrong)"
+    ],
+    "approval_required": false,
+    "dry_run": true,
+    "trail": [
+      "[generator] 2 candidate plans for H6: ['strat-full', 'strat-k8s-default']",
+      "[ranking] strat-full(58.0) > strat-k8s-default(-98.8)"
+    ]
+  },
+  "recovery_report": {
+    "status": "SUCCESS_LIVE",
+    "simulated": false,
+    "strategy_id": "strat-full",
+    "planned_actions": [
+      {
+        "step": 1,
+        "action_type": "ROLLBACK",
+        "target": "inference-service",
+        "parameters": {
+          "action": "rollback_config",
+          "rationale": "new image cannot be pulled"
+        }
+      }
+    ],
+    "executed_actions": [
+      {
+        "step": 1,
+        "action_type": "ROLLBACK",
+        "target": "inference-service",
+        "parameters": {
+          "action": "rollback_config",
+          "rationale": "new image cannot be pulled"
+        },
+        "cmd": "kubectl rollout undo deployment/inference-service -n prod",
+        "stdout": "deployment.apps/inference-service rolled back",
+        "stderr": "",
+        "status": "success",
+        "at": 1798437646.7709355
+      }
+    ],
+    "rollback_results": [],
+    "verification_success": true,
+    "verified_at": 1798437678.9274874,
+    "trail": [
+      "[policy] valid=True mode=approve approved=True gate=open",
+      "[planner] 1 action(s)",
+      "[dry-run] passed=True (server)",
+      "[executor] kubectl rollout undo deployment/inference-service -n prod -> success",
+      "[verifier] deployment/inference-service stable=True",
+      "[consensus] status=SUCCESS_LIVE"
+    ]
+  }
+}

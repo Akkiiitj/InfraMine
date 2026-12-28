@@ -12,6 +12,22 @@ _lock = threading.Lock()
 _counts = Counter()
 _claimed = set()
 _started = {}
+_healthy_rollouts = {}
+
+
+def record_healthy_rollout(namespace: str, service: str, ts: float = None) -> float:
+    """Record timestamp when a deployment verified healthy after remediation."""
+    val = float(ts or time.time())
+    key = (namespace, service)
+    with _lock:
+        _healthy_rollouts[key] = max(_healthy_rollouts.get(key, 0.0), val)
+        return _healthy_rollouts[key]
+
+
+def get_last_healthy_rollout(namespace: str, service: str) -> float:
+    """Return latest verified healthy rollout timestamp for (namespace, service)."""
+    with _lock:
+        return _healthy_rollouts.get((namespace, service), 0.0)
 
 
 def _plain(o):
@@ -138,8 +154,9 @@ def build_router(trigger_pipeline, pipeline_status):
             raise HTTPException(401, "bad token")
         if payload.get("status") != "firing":
             return {"ignored": "not firing"}
-        if pipeline_status.get("status") in ("triggered", "running"):
-            return {"ignored": "pipeline already running"}
-        return trigger_pipeline(background_tasks, None)
+        res = trigger_pipeline(background_tasks, None)
+        if res.get("deduplicated"):
+            return {"ignored": res["message"], "incident_id": res["incident_id"], "deduplicated": True}
+        return res
 
     return router

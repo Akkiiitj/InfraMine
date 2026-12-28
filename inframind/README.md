@@ -1,318 +1,275 @@
-<div align="center">
+# InfraMind
 
-<img src="https://img.shields.io/badge/InfraMind-Cognitive%20SRE-6366F1?style=for-the-badge&logo=kubernetes&logoColor=white" alt="InfraMind"/>
+**A Kubernetes root-cause and remediation engine that knows when *not* to act.**
 
-# 🧠 InfraMind — Cognitive SRE Platform
+`Python` · `LangGraph` · `FastAPI` · `Kubernetes` · `scikit-learn` · `MLflow`
 
-**Autonomous infrastructure intelligence powered by multi-agent AI.**  
-*Monitor → Detect → Diagnose → Optimize → Recover — all on autopilot.*
-
-[![Python](https://img.shields.io/badge/Python-3.11+-3776AB?style=flat-square&logo=python&logoColor=white)](https://python.org)
-[![Streamlit](https://img.shields.io/badge/Streamlit-1.35+-FF4B4B?style=flat-square&logo=streamlit&logoColor=white)](https://streamlit.io)
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.111+-009688?style=flat-square&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
-[![LangGraph](https://img.shields.io/badge/LangGraph-Multi--Agent-4B0082?style=flat-square)](https://langchain-ai.github.io/langgraph)
-[![MLflow](https://img.shields.io/badge/MLflow-Experiment%20Tracking-0194E2?style=flat-square&logo=mlflow&logoColor=white)](https://mlflow.org)
-[![Groq](https://img.shields.io/badge/Groq-LLaMA%203.3%2070B-F55036?style=flat-square)](https://groq.com)
-[![Kubernetes](https://img.shields.io/badge/Kubernetes-Orchestration-326CE5?style=flat-square&logo=kubernetes&logoColor=white)](https://kubernetes.io)
-
-</div>
+> Kubernetes restarts what crashed. InfraMind asks **why** it crashed, rejects the fixes that would not work, applies a gated one, checks that it held, and undoes it if it did not.
 
 ---
 
-## 🚀 What is InfraMind?
+## It's 3 a.m. and you're on call
 
-InfraMind is a **production-grade, autonomous Site Reliability Engineering (SRE) platform** that uses a network of cognitive AI agents to continuously monitor your Kubernetes infrastructure. When something goes wrong, InfraMind doesn't just alert you — it **diagnoses the root cause, selects an optimal remediation strategy, and executes recovery actions**, all with full auditability and optional human-in-the-loop approval.
+The pager says `checkout` is failing. The pods are restarting. What do you do?
 
-Built for DevOps teams who want to move from reactive firefighting to proactive, AI-driven operations.
+The tempting answers are *restart it* or *scale it*. But the same symptom can come from very different causes:
 
----
+- If **Redis is down**, more checkout pods mean more failing connections.
+- If it is a **memory leak**, a restart buys a few hours and hides the evidence.
+- If the **certificate expired**, a restart changes nothing.
+- If the **CPU limit is too tight**, every new replica is throttled the same way.
+- If a **bad release** shipped, you want the previous version, now.
 
-## ✨ Key Features
+The slow part of an incident is often not typing the fix. It is working out which fix is right, and not making things worse on the way. That is the part I wanted a tool for.
 
-| Feature | Description |
-|--------|-------------|
-| 🔍 **Anomaly Detection** | IsolationForest model continuously monitors CPU, memory, latency, and error rates |
-| 🧠 **Multi-Agent AI** | 4 LangGraph subgraphs with 27 cognitive nodes work in parallel |
-| 🕸 **Causal Graph RCA** | Bayesian inference builds causal chains to pinpoint root causes |
-| ⚖ **Pareto Optimization** | Cost/safety trade-off ranking selects the best remediation strategy |
-| 🔁 **Auto-Recovery** | Kubernetes patching with dry-run validation before execution |
-| 🙋 **Human-in-the-Loop** | Optional approval gate before executing high-impact actions |
-| 💬 **AI Assistant** | Groq-powered LLaMA 3.3 chatbot answers pipeline and architecture questions |
-| 📊 **Live Dashboard** | Real-time Streamlit UI with glassmorphism design |
-| 🧪 **MLflow Tracking** | Full experiment lifecycle management with model staging |
-| 📡 **Prometheus/Grafana** | Full observability stack integration |
+**InfraMind does the first 15 minutes of triage for you:** which pod failed first, what changed, what the evidence says, what *not* to do, and what to do instead.
 
 ---
 
-## 🏗 Architecture
+## Proof on a live cluster
 
+Tested on `kind` against a 2-replica `inference-service` in namespace `prod`, with `PIPELINE_MODE=live`.
+
+| Fault injected | Kubernetes alone | InfraMind diagnosis | What happened |
+| :--- | :--- | :--- | :--- |
+| Bad image tag (`ImagePullBackOff`) | Release stays stuck | `H6` (0.87) | `rollout undo`, verified in **32.2 s** |
+| `CrashLoopBackOff` (`exit 1`) | Keeps crashing | `H6` (0.87), vetoed `restart_pods` | `rollout undo`, verified in **35.8 s** |
+| Missing secret | Release stays stuck | `H6` (0.87) | `rollout undo`, verified in **32.4 s** |
+| CPU limit of `20m` (throttled ratio 0.732) | Stays throttled | `H7` (0.92), vetoed `scale_out` | Limit patched `20m → 200m`, undo recorded |
+| Fix that fails its stability check | — | — | Previous `20m` limit **restored**, handed to a human |
+| Code bug (`ZeroDivisionError`, pod still `Running`) | Liveness passes, stays broken | `H3` (0.71) | `rollout undo` succeeded |
+| Redis scaled to zero | Callers go unhealthy, cause not named | `H4` (0.87), vetoed `scale_out_callers` | Run in `observe` mode: diagnosed, nothing changed |
+| Two faults back to back | — | `H6`, then `H3` | 2 stale events excluded, no carry-over |
+| Single pod delete | **Self-heals in 8.94 s** | No action needed | Kubernetes is already enough here |
+
+That last row matters: **a good remediation tool stays out of the way when the platform can heal itself.**
+
+Timings are from single runs on a local cluster and exclude time waiting for a human, except where auto-approved. They are not production MTTR figures.
+<details>
+<summary>Sample live postmortem report (<code>reports/44d5ab8b-69b4-41b2-ab1e-dce35652c088.json</code>)</summary>
+
+For the full validation report—all 9 live `kind` tests, the 24-scenario benchmark breakdown, incident JSON evidence, MLflow metrics, and measurement boundaries—see **[IMPACT.md](./IMPACT.md)**.
+
+```json
+{
+  "incident_id": "44d5ab8b-69b4-41b2-ab1e-dce35652c088",
+  "incident_declared": true,
+  "risk_score": 0.91,
+  "seconds_start_to_verified": 127.3,
+  "rca_report": {
+    "hypothesis_id": "H6",
+    "confidence": 0.87,
+    "margin_to_runner_up": 0.515,
+    "do_not_do": ["restart_only (config still wrong)"],
+    "patient_zero": { "pod": "inference-service-7b69cb494d-mz74n", "ts": 1798437353.0 },
+    "ruled_out": [
+      {
+        "id": "H3",
+        "desc": "Bad deploy / code regression in inference-service",
+        "confidence": 0.355,
+        "why_not": ["config/image errors explain this more specifically than a code regression"]
+      }
+    ],
+    "timeline": {
+      "Config Error": "2026-12-28T05:55:53",
+      "Deploy": "2026-12-28T06:18:58",
+      "Service Disruption": "2026-12-28T06:19:47"
+    }
+  },
+  "opt_report": {
+    "selected": "strat-full",
+    "safety": 0.85,
+    "rejected": [
+      {
+        "id": "strat-k8s-default",
+        "steps": ["scale_out->inference-service"],
+        "why": "lower utility (-98.8 vs 58.0)"
+      }
+    ],
+    "dry_run": true
+  },
+  "recovery_report": {
+    "status": "SUCCESS_LIVE",
+    "simulated": false,
+    "executed_actions": [
+      {
+        "action_type": "ROLLBACK",
+        "target": "inference-service",
+        "cmd": "kubectl rollout undo deployment/inference-service -n prod",
+        "status": "success"
+      }
+    ],
+    "verification_success": true,
+    "trail": [
+      "[policy] valid=True mode=approve approved=True gate=open",
+      "[planner] 1 action(s)",
+      "[dry-run] passed=True (server)",
+      "[executor] kubectl rollout undo deployment/inference-service -n prod -> success",
+      "[verifier] deployment/inference-service stable=True",
+      "[consensus] status=SUCCESS_LIVE"
+    ]
+  }
+}
+
+---
+
+## Real situations, end to end
+
+Many symptoms boil down to **10 causes** and **3 outcomes**: fix it, ask a human, or ignore it.
+
+🟢 run on a live cluster  🟡 verified with fixtures (actions simulated)
+
+| What you see | What is really wrong | What InfraMind does | Proof |
+| :--- | :--- | :--- | :---: |
+| New release will not start | Bad image tag | Roll back | 🟢 |
+| Pods crash-loop after a change | Broken startup | Roll back, do not restart | 🟢 |
+| `CreateContainerConfigError` | Missing secret | Roll back the release that needs it | 🟢 |
+| Requests error, pods look healthy | Code regression | Roll back | 🟢 |
+| Slow service, node CPU looks fine | CPU limit too tight | Raise the limit, do not scale out | 🟢 |
+| `checkout` failing | Redis is down | Blame the dependency, leave callers alone | 🟢 diagnosis |
+| OOMKills as traffic climbs | Traffic surge, HPA at max | Raise the HPA ceiling, then scale | 🟡 |
+| OOMKills with flat traffic | Memory leak | Plan a rollback and ask first | 🟡 |
+| Pods evicted | Node memory pressure | Propose more node capacity | 🟡 |
+| Pod evicted, `no space left` | Disk full, not memory | Propose freeing or expanding the volume, ask first | 🟡 |
+| Users fail, pods are green | Expired certificate | Propose renewal and an expiry alert | 🟡 |
+| Connection pool exhausted | Retry storm | Propose a circuit breaker, do not scale callers | 🟡 |
+| Metrics stop arriving | Monitoring is blind | Ask a human | 🟡 |
+| Nightly backup never ran | Dead cron job | Ask a human | 🟡 |
+| One host of eight is erroring | Fleet divergence | Ask a human | 🟡 |
+| Memory creeping after a deploy | Possible early leak | Forecast time to failure, ask a human | 🟡 |
+| Restart five hours ago, or an old `BackOff` event | Already healed | Ignore | 🟡 |
+| Pod is 10 seconds old | Still starting | Ignore | 🟡 |
+
+Two of these follow well-known failure patterns: a backup that silently stops running (GitLab, 2017) and one server left on different code from the rest (Knight Capital, 2012). Threshold alerts are poor at catching things that *fail to happen*.
+
+---
+
+## How it works
+
+```mermaid
+flowchart TD
+  S[Pods · events · logs · cgroup stats · metrics] --> M[1 Monitoring<br/>detect and score risk]
+  M -->|healthy| I[Ignore]
+  M -->|ambiguous| H[Human]
+  M -->|incident| R[2 Root cause<br/>patient zero, timeline, H1 to H10]
+  R -->|low confidence| H
+  R --> O[3 Optimization<br/>candidate plans plus the naive default]
+  O -. veto harmful plans .-> O
+  O -->|no safe plan| H
+  O --> P{Policy<br/>observe · approve · auto}
+  P -->|observe or unapproved| H
+  P --> D[4 Recovery<br/>server dry run, allowlist, execute]
+  D --> V{Stable?}
+  V -->|yes| J[Postmortem JSON]
+  V -->|no| U[Restore previous state] --> H
+  H -->|approves a plan| D
 ```
-┌──────────────────────────────────────────────────────────┐
-│                    InfraMind Platform                     │
-├──────────────────────────────────────────────────────────┤
-│                                                          │
-│   ┌─────────────┐    ┌──────────────────────────────┐   │
-│   │  Streamlit  │    │     LangGraph Orchestrator   │   │
-│   │  Dashboard  │◄───│  ┌──────┐ ┌─────┐ ┌──────┐  │   │
-│   │  + Chatbot  │    │  │ Mon. │►│ RCA │►│ Opt. │  │   │
-│   └─────────────┘    │  └──────┘ └─────┘ └──┬───┘  │   │
-│                      │                    ┌──▼───┐  │   │
-│   ┌─────────────┐    │                    │ Rec. │  │   │
-│   │  FastAPI    │    │                    └──────┘  │   │
-│   │  Inference  │    └──────────────────────────────┘   │
-│   │  Service    │                                        │
-│   └─────────────┘    ┌──────────┐  ┌──────────────┐    │
-│                      │  MLflow  │  │  Prometheus  │    │
-│   ┌─────────────┐    │ Tracking │  │  + Grafana   │    │
-│   │ Kubernetes  │    └──────────┘  └──────────────┘    │
-│   │  Cluster   │                                        │
-│   └─────────────┘                                       │
-└──────────────────────────────────────────────────────────┘
-```
 
-### Agent Subgraphs
+**1. Monitoring (6 nodes).** Thresholds, median-based spike detection, log bursts, gray failure, fleet divergence, change correlation, Kubernetes warning events, silent-failure checks and direct detectors for throttling, disk, certificates and retries. Independent signals combine with noisy-OR, so one weak signal does not page.
 
-#### 👁 Monitoring SubGraph (6 nodes)
-Continuously samples Prometheus metrics, detects anomaly signatures, computes trend momentum, forecasts time-to-failure, and calculates a composite risk score. Declares incidents when consensus risk exceeds threshold.
+**2. Root cause (7 nodes).** Collects pod status, events and logs (including the previous container's), finds the first failing pod, orders events in time, and scores ten hypotheses with weighted evidence for and against.
 
-#### 🔍 Root Cause Analysis SubGraph (7 nodes)
-Scopes the incident, collects evidence from Loki and the Kubernetes API, builds a causal graph, generates hypotheses, applies Bayesian updates, and reaches consensus on the root cause with confidence scores.
+| | | | |
+| :--- | :--- | :--- | :--- |
+| `H1` memory leak | `H2` traffic surge | `H3` bad deploy | `H4` dependency down |
+| `H5` node pressure | `H6` config / image | `H7` CPU throttling | `H8` disk full |
+| `H9` certificate expiry | `H10` retry storm | | |
 
-#### ⚖ Optimization SubGraph (7 nodes)
-Generates candidate remediation strategies, analyzes cost and safety for each, applies Pareto ranking, and selects the optimal action. Supports HITL approval gate before execution.
+**3. Optimization (7 nodes).** Builds plans in *mitigate → fix → prevent* order, adds the plan you would get by default (restart or scale), vetoes whatever the diagnosis rules out, and ranks the rest on safety, chance of relief and cost.
 
-#### ⚕ Recovery SubGraph (7 nodes)
-Validates policy constraints, generates Kubernetes JSON patches, runs dry-run server-side validation, executes the patch, and verifies recovery by monitoring metric stabilization.
+**4. Recovery (7 nodes).** Policy gate, dry run, execution, verification and restore.
+
+The diagnosis is **deterministic**: the same evidence gives the same answer, with the reasons listed. An LLM (Groq) is optional and limited to unrecognised log templates and near-ties. It never invents a cause.
 
 ---
 
-## 📂 Project Structure
+## Why you could trust it near a cluster
 
-```
-inframind/
-├── agents/
-│   ├── monitoring_agent/     # Prometheus scraping + pattern detection
-│   ├── root_cause_agent/     # Causal graph + Bayesian RCA
-│   ├── optimization_agent/   # Strategy ranking + Pareto selection
-│   ├── recovery_agent/       # K8s patching + verification
-│   ├── orchestrator/         # LangGraph multi-agent coordinator
-│   ├── pf_analyzer/          # Performance analysis utilities
-│   └── shared/               # Common models and utilities
-├── frontend/
-│   ├── dashboard.py          # Streamlit app (main UI + chatbot)
-│   ├── css/style.css         # Premium glassmorphism design system
-│   ├── requirements.txt      # Frontend dependencies
-│   └── .streamlit/config.toml
-├── services/                 # FastAPI inference service
-├── mlops/                    # MLflow training pipeline
-├── data/                     # Synthetic dataset generation
-├── kubernetes/               # K8s manifests + Helm charts
-├── observability/            # Prometheus + Grafana configs
-├── simulator/                # Incident simulation tools
-├── ci_cd/                    # GitHub Actions pipelines
-├── render.yaml               # Render cloud deployment
-├── docker-compose.yml        # Local full-stack setup
-├── requirements.txt          # Root dependencies
-└── .env                      # Environment variables
-```
+| Guard rail | What it does |
+| :--- | :--- |
+| `observe` / `approve` / `auto` | Live mode asks before changing anything by default |
+| Action and deployment allowlists | It can only do listed things to listed deployments |
+| Namespaced RBAC | A dedicated `remediator` ServiceAccount (`deploy/rbac.yaml`) |
+| Server-side dry run | Catches rejected changes before they happen |
+| Healthy check | Skips a restart if Kubernetes already recovered |
+| Verify and restore | Restores previous values when a change does not hold |
+| Human escalation | Low confidence, ties and unsafe plans stop here |
+| Postmortem JSON | Evidence, rejected plans, actions and timestamps per incident |
+| Namespaced RBAC | A dedicated `remediator` ServiceAccount (`deploy/rbac.yaml`). Note: without `PROMETHEUS_URL`, reading `/sys/fs/cgroup/cpu.stat` requires `pods/exec` (`create`) — a powerful permission that can execute commands inside containers in that namespace. Scope it with a `Role` (not `ClusterRole`), and remove `pods/exec` once Prometheus is configured. |
 
 ---
 
-## ⚡ Quick Start
+## Test results
 
-### Prerequisites
+**24-scenario fixture benchmark** (`python3 -m scripts.benchmark_inframind`)
 
-- Python 3.11+
-- Docker + Docker Compose
-- A running Kubernetes cluster (or minikube for local dev)
-- Groq API key → [console.groq.com](https://console.groq.com)
+| Measure | Result |
+| :--- | :--- |
+| Expected cause identified | 13 / 13 |
+| Default restart-or-scale plan vetoed | 10 / 13 |
+| Silent or ambiguous cases escalated | 7 / 7 |
+| False positives on healthy controls | 0 / 4 |
+| Fault cases completed in simulation / sent to a human | 9 / 4 |
 
-### 1. Clone & Configure
+These scenarios are hand-written, so this shows the logic behaves as designed. It is **not** an accuracy estimate for unseen production faults.
+
+**Safety tests** (`python3 -m pytest -q`): 10 / 10 passed, covering approval gating, allowlists, action ordering, CPU limit patch and rollback, ML corroboration and data splits.
+
+**Anomaly model** (`IsolationForest`, tracked in MLflow, synthetic data): validation precision 1.00, recall 0.60, F1 0.75. It is **corroboration only**. Alone it scores 0.30 and pages nobody; with a CPU spike the risk rises to 0.61.
+
+---
+
+## Quick start
 
 ```bash
-git clone https://github.com/your-org/inframind.git
-cd inframind
-
-# Copy and configure environment variables
-cp .env.example .env
-```
-
-Edit `.env`:
-
-```env
-GROQ_API_KEY=gsk_your_groq_api_key_here
-
-# Observability
-PROM_URL=http://localhost:9090
-
-# MLflow
-MLFLOW_TRACKING_URI=http://localhost:5000
-MLFLOW_EXPERIMENT=inframind-anomaly-detection
-MLFLOW_MODEL_NAME=inframind-anomaly-detector
-
-# API
-API_BASE=http://localhost:8000
-```
-
-### 2. Local Development (Docker Compose)
-
-```bash
-docker-compose up --build
-```
-
-This starts:
-- FastAPI inference service on `:8000`
-- MLflow tracking server on `:5000`
-- Prometheus on `:9090`
-- Grafana on `:3000`
-
-### 3. Run the Dashboard
-
-```bash
-cd frontend
 pip install -r requirements.txt
-streamlit run dashboard.py
+
+# No cluster needed
+python3 -m scripts.benchmark_inframind
+python3 -m pytest -q
 ```
 
-Open [http://localhost:8501](http://localhost:8501)
-
-### 4. Deploy to Kubernetes (Minikube)
+On a **test** cluster:
 
 ```bash
-# Start minikube
-minikube start --cpus=4 --memory=8g
+kubectl apply -f deploy/rbac.yaml
+export PIPELINE_MODE=live REMEDIATION_MODE=approve
+export TARGET_NAMESPACE=prod TARGET_SERVICE=inference-service
+export APPROVAL_TOKEN=change-me
+python3 -m agents.server                   # port 8080
 
-# Build and load Docker images
-docker build -t inframind-api:latest ./services
-minikube image load inframind-api:latest
-
-# Apply manifests
-kubectl apply -f kubernetes/
-
-# Check pods
-kubectl get pods -n inframind
+# second terminal, same APPROVAL_TOKEN
+python3 scripts/live_chaos.py --approve    # break a release, watch it recover
 ```
 
----
+Optional: `PROMETHEUS_URL`, `TARGET_HEALTH_URL`, `SLACK_WEBHOOK_URL`, `WEBHOOK_TOKEN` (Alertmanager), `MLFLOW_ENABLED=1`, `GROQ_API_KEY`.
 
-## 🖥 Dashboard Guide
+| Endpoint | Purpose |
+| :--- | :--- |
+| `POST /run` | Run the pipeline |
+| `GET /status` | Stage, logs and result |
+| `POST /approve/{incident_id}` | Approve or reject a plan |
+| `POST /webhook/alertmanager` | Trigger from an alert |
+| `GET /metrics` | Prometheus counters |
 
-The InfraMind dashboard has **4 tabs**:
-
-| Tab | Contents |
-|-----|----------|
-| 📊 **Overview** | Live metric cards, time-series charts, system status, MLflow model info |
-| ⚙️ **Pipeline** | Cognitive orchestrator flow, causal graph, agent audit log |
-| 🔮 **Inference** | Live inference tester to send payloads to the FastAPI service |
-| 💬 **AI Assistant** | Groq-powered chatbot for pipeline/architecture questions |
-
-### Simulating an Incident
-
-1. Click **🚨 Trigger Incident** in the sidebar
-2. Watch metrics spike (CPU → ~78%, latency → ~340ms)
-3. Use **⏩ Step** to advance the pipeline one node at a time
-4. Or use **⚡ Full Run** to execute all 24 pipeline steps instantly
-5. Approve or reject the HITL remediation gate
-6. Watch the system self-heal
-
----
-
-## 🤖 AI Chatbot
-
-The built-in **InfraMind Assistant** is powered by **Groq's LLaMA 3.3 70B** model and is context-aware of the entire platform architecture. It can answer questions like:
-
-- *"How does the RCA subgraph determine the root cause?"*
-- *"What is the Pareto ranking strategy?"*
-- *"How does HITL approval work?"*
-- *"What metrics trigger an incident?"*
-- *"Explain the IsolationForest model used here"*
-
-No external API calls go through your cluster — the chatbot communicates directly with Groq from the frontend.
-
----
-
-## 🧪 ML Pipeline
-
-InfraMind uses a **scikit-learn IsolationForest** model for real-time anomaly detection:
-
-| Metric | Value |
-|--------|-------|
-| Model  | IsolationForest |
-| Val F1 | 0.821 |
-| Val Accuracy | 0.893 |
-| Stage | Staging |
-| Experiment | `inframind-anomaly-detection` |
-
-To retrain:
+Retrain the model:
 
 ```bash
-cd mlops
-python train.py
-```
-
-MLflow automatically tracks parameters, metrics, and artifacts. Promoted models are served via the FastAPI inference endpoint.
-
----
-
-## 🌐 Cloud Deployment
-
-### Render
-
-```bash
-# Deploy using render.yaml (already configured)
-render deploy
-```
-
-### Environment Variables for Production
-
-Set these in your cloud provider's secrets manager:
-
-```
-GROQ_API_KEY
-MLFLOW_TRACKING_URI
-API_BASE
-PROM_URL
-GRAFANA_URL
+MLFLOW_ALLOW_FILE_STORE=true MLFLOW_TRACKING_URI=./mlruns python3 mlops/retraining/pipeline.py
 ```
 
 ---
 
-## 🛡 Security & HITL
+## Honest limits
 
-InfraMind enforces a **Human-in-the-Loop (HITL)** gate before executing high-impact Kubernetes actions:
+- Traffic surge, leak, node pressure, disk, certificate and retry cases are verified with fixtures, not on a live cluster.
+- Dependency restore, circuit breaker, certificate renewal, node and disk actions are **recommendations**. In live mode they go to a human.
+- Verification checks rollout health and restarts, not full SLOs.
+- Confidence is a weighted evidence score, not a calibrated probability.
+- Live log collection uses the Kubernetes API. Loki is only used by the RCA module's standalone collector.
+- `/run` is unauthenticated; keep the service inside the cluster.
+- Incident state is held in memory.
 
-1. Optimization subgraph selects remediation strategy
-2. Dashboard shows the proposed action and requires operator approval
-3. **Approve** → Recovery subgraph executes patch with dry-run validation
-4. **Reject** → Incident escalated to on-call team
+## Roadmap
 
-All agent decisions are logged in the **Agent Audit Log** with timestamps and reasoning.
-
----
-
-## 🤝 Contributing
-
-```bash
-# Fork → clone → branch
-git checkout -b feat/your-feature
-
-# Make changes, test
-python -m pytest tests/
-
-# PR with clear description
-git push origin feat/your-feature
-```
-
----
-
-## 📄 License
-
-MIT License — see [LICENSE](LICENSE) for details.
-
----
-
-<div align="center">
-
-Built with ❤️ by the InfraMind team · Powered by LangGraph, Groq, MLflow & Kubernetes
-
-</div>
+Live Prometheus verification of `H1` and `H2`, a comparison with existing tools on the same faults, an end-to-end `kind` job in CI, a Grafana dashboard and a one-click Slack approval.

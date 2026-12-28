@@ -66,7 +66,7 @@ def run_pipeline() -> None:
         # ── 4. Register ───────────────────────────────────────────────────
         log.info("Registering model as: %s", MODEL_NAME)
         model_uri = f"runs:/{run_id}/model"
-        mlflow.sklearn.log_model(model, "model")
+        mlflow.sklearn.log_model(model, "model", serialization_format="cloudpickle")
         mv = mlflow.register_model(model_uri, MODEL_NAME)
         log.info("Model registered → version %s", mv.version)
 

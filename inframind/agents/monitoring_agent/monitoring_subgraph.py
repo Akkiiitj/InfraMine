@@ -7,6 +7,7 @@ from statistics import median
 
 from langgraph.graph import StateGraph, END
 from agents.orchestrator.cognitive_state import CognitiveState
+from agents.shared import live_signals
 
 # ----------------------------------------------------------------- config ---
 PROM_URL = os.getenv("PROMETHEUS_URL")  # e.g. http://prometheus:9090 ; unset = use state only
@@ -47,6 +48,9 @@ WEIGHTS = {
     "TTF<30m": 0.80,
     "TTF<120m": 0.40,
     "Pod Unhealthy / Restarting": 0.82,
+    "K8s Warning Events": 0.50,
+    "MLflow IsolationForest Anomaly": 0.30,
+    **live_signals.EXTRA_WEIGHTS,
 }
 
 
@@ -211,7 +215,7 @@ def pattern_detector_node(state: CognitiveState):
         _note(a, "pattern", f"scheduled jobs overdue: {a['late_heartbeats']}")
 
     # --- log burst vs own baseline (needs logs, not metrics) ---
-    errs = [l["ts"] for l in raw.get("logs", []) if l.get("level") == "ERROR"]
+    errs = live_signals.error_timestamps(raw)
     recent = sum(1 for t in errs if now - t <= 300)
     baseline = sum(1 for t in errs if 300 < now - t <= 2100) / 6.0  # per 5 min
     if recent >= 10 and recent >= 3 * max(baseline, 1):
@@ -247,10 +251,14 @@ def pattern_detector_node(state: CognitiveState):
 
     # --- k8s pod-health signal: catches Krkn pod-kill / OOM / CrashLoop ---
     k8s_pods = (raw.get("k8s") or {}).get("pods", [])
-    bad_pods = [
-        p["name"] for p in k8s_pods
-        if not p.get("ready") or p.get("restarts", 0) > 0
-    ]
+    bad_pods = live_signals.bad_pods(k8s_pods, now)
+    patterns.extend(live_signals.extra_patterns(raw))
+    warnings = live_signals.warning_events(raw, now)
+    if warnings:
+        patterns.append("K8s Warning Events")
+        _note(a, "pattern", f"warning events: {warnings}")
+    if live_signals.mlflow_anomaly(raw):
+        patterns.append("MLflow IsolationForest Anomaly")
     if bad_pods:
         patterns.append("Pod Unhealthy / Restarting")
         _note(a, "pattern", f"unhealthy or restarted pods detected: {bad_pods}")

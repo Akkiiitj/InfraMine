@@ -31,6 +31,7 @@ from statistics import median
 
 from langgraph.graph import StateGraph, END
 from agents.orchestrator.cognitive_state import CognitiveState, LogEvent, Hypothesis
+from agents.root_cause_agent import extra_hypotheses
 
 RCA_WINDOW_S = 60 * 60
 RCA_LIVE = os.getenv("RCA_LIVE") == "1"          # pull from a real cluster via kubectl
@@ -209,7 +210,7 @@ SIGS = [
     ("oom", re.compile(r"OOMKill|Out of memory|oom-kill|Killed process|MemoryError|OutOfMemoryError|Cannot allocate memory", re.I)),
     ("evict", re.compile(r"Evicted|DiskPressure|MemoryPressure|NodeNotReady|node was low on resource", re.I)),
     ("config", re.compile(r"CreateContainerConfigError|(secret|configmap) \S+ not found|missing required env|invalid configuration|KeyError: '[A-Z_]+'", re.I)),
-    ("imagepull", re.compile(r"ErrImagePull|ImagePullBackOff", re.I)),
+    ("imagepull", re.compile(r"ErrImagePull|ImagePullBackOff|Failed to pull image|Back-off pulling image|pull access denied", re.I)),
     ("dep_conn", re.compile(r"connection refused|ECONNREFUSED|no route to host|Name or service not known|could not connect|connecting to \S+:\d+", re.I)),
     ("timeout", re.compile(r"timed? ?out|deadline exceeded", re.I)),
     ("probe", re.compile(r"(Readiness|Liveness|Startup) probe failed", re.I)),
@@ -264,8 +265,11 @@ def observation_node(state: CognitiveState):
     raw = dict(state.get("raw_signals", {}) or {})
     now = raw.get("now") or time.time()
     k8s = raw.get("k8s", {})
+    last_healthy = float(raw.get("last_healthy_rollout_ts") or k8s.get("last_healthy_rollout_ts") or 0.0)
+    window_start = max(now - RCA_WINDOW_S, last_healthy)
     scope = {"service": raw.get("service"), "namespace": raw.get("namespace") or k8s.get("namespace", "default"),
-             "incident_ts": now, "window_start": now - RCA_WINDOW_S, "window_end": now,
+             "incident_ts": now, "window_start": window_start, "window_end": now,
+             "last_healthy_rollout_ts": last_healthy or None,
              "symptoms": list(state.get("active_patterns", [])), "monitoring_risk": state.get("risk_score"),
              "monitoring_ttf_min": state.get("ttf_estimate")}
     carried = (raw.get("analysis") or {}).get("evidence", [])
@@ -289,12 +293,14 @@ def evidence_collector_node(state: CognitiveState):
     k8s = k8s or {"pods": [], "events": [], "logs": {}}
 
     ev = []
+    cutoff = sc.get("last_healthy_rollout_ts") or 0.0
     # a restarted pod's last words (logs just before it died) matter even if the crash predates the window
     death = {p["name"]: p["last_terminated"]["ts"] for p in k8s.get("pods", []) if p.get("last_terminated")}
     for pod, lines in k8s.get("logs", {}).items():
         for l in sorted(lines, key=lambda x: x["ts"])[-300:]:
             in_win = sc["window_start"] <= l["ts"] <= sc["window_end"]
-            pre_death = pod in death and death[pod] - 300 <= l["ts"] <= death[pod] + 5
+            pre_death = (pod in death and death[pod] >= cutoff
+                         and max(cutoff, death[pod] - 300) <= l["ts"] <= death[pod] + 5)
             if in_win or pre_death:
                 ev.append(LogEvent(timestamp=_iso(l["ts"]), level=_level(l["line"]),
                                    message=f"pod={pod} | {l['line']}"))
@@ -302,10 +308,17 @@ def evidence_collector_node(state: CognitiveState):
         if sc["window_start"] <= e["ts"] <= sc["window_end"]:
             lvl = "ERROR" if e["reason"] in ("OOMKilling", "Evicted", "Failed") else "WARN" if e.get("type") == "Warning" else "INFO"
             ev.append(LogEvent(timestamp=_iso(e["ts"]), level=lvl,
-                               message=f"pod={e['object']} | [k8s-event] {e['reason']}: {e['message']}"))
+                               message=f"pod={e['object'].removeprefix('pod/')} | [k8s-event] {e['reason']}: {e['message']}"))
     for p in k8s.get("pods", []):  # pod state is evidence even if the kill was before the window
+        wr = p.get("waiting_reason")
+        if wr in ("ImagePullBackOff", "ErrImagePull", "CreateContainerConfigError"):
+            ev.append(LogEvent(
+                timestamp=_iso(sc["incident_ts"]),
+                level="ERROR",
+                message=f"pod={p['name']} | [k8s-status] waiting reason={wr}",
+            ))
         lt = p.get("last_terminated")
-        if lt:
+        if lt and lt["ts"] >= cutoff:
             ev.append(LogEvent(timestamp=_iso(lt["ts"]), level="ERROR",
                                message=f"pod={p['name']} | [k8s-status] last terminated reason={lt['reason']} "
                                        f"exit={lt.get('exitCode')} restarts={p['restarts']} "
@@ -407,7 +420,9 @@ def causal_graph_builder_node(state: CognitiveState):
     cpu_on = next((t for t, v in hist.get("cpu", []) if v > 90), None)
     if cpu_on:
         tl["CPU Saturation"] = {"ts": cpu_on, "pod": None, "detail": "cpu > 90%"}
-    deploys = [e for e in raw.get("events", []) if e.get("type") == "deploy" and 0 <= now - e["ts"] <= 72 * 3600]
+    cutoff = rca["scope"].get("last_healthy_rollout_ts") or 0.0
+    deploys = [e for e in raw.get("events", [])
+               if e.get("type") == "deploy" and e["ts"] >= cutoff and 0 <= now - e["ts"] <= 72 * 3600]
     if deploys:
         d = max(deploys, key=lambda e: e["ts"])
         tl["Deploy"] = {"ts": d["ts"], "pod": None, "detail": f"{d.get('service')}@{d.get('version')}"}
@@ -442,7 +457,8 @@ def _oom_pods(c):
 
 
 def _deploys(c):
-    return [e for e in c["raw"].get("events", []) if e.get("type") == "deploy"]
+    cutoff = c["scope"].get("last_healthy_rollout_ts") or 0.0
+    return [e for e in c["raw"].get("events", []) if e.get("type") == "deploy" and e["ts"] >= cutoff]
 
 
 def _v_leak(c):
@@ -526,6 +542,9 @@ def _v_deploy(c):
         return [(-1.0, "no deploy in the 60m before the first error")], [], "no related deploy"
     d = max(near, key=lambda e: e["ts"])
     chk.append((1.5, f"deploy {d.get('service')}@{d.get('version')} landed {(pz['ts'] - d['ts']) / 60:.0f}m before first error"))
+    if any(b["categories"].get("config") or b["categories"].get("imagepull")
+           for b in c["findings"]["by_pod"].values()):
+        chk.append((-1.0, "config/image errors explain this more specifically than a code regression"))
     erroring = {p for p, b in c["findings"]["by_pod"].items() if b["errors"]}
     new = [p["name"] for p in c["pods"] if p.get("version") == d.get("version")]
     old_ok = [p["name"] for p in c["pods"] if p.get("version") != d.get("version") and p["name"] not in erroring and p["app"] == _svc(c)]
@@ -579,7 +598,8 @@ def _v_node(c):
 
 
 def _v_config(c):
-    cat = [p for p, b in c["findings"]["by_pod"].items() if b["categories"].get("config")]
+    cat = [p for p, b in c["findings"]["by_pod"].items()
+           if b["categories"].get("config") or b["categories"].get("imagepull")]
     if not cat:
         return [(-2.0, "no config/secret/image errors")], [], "none"
     chk = [(2.5, f"config errors on {cat}")]
@@ -608,6 +628,7 @@ def hypothesis_generator_node(state: CognitiveState):
     trig = {"H1": "OOMKilled" in tl or "Memory Spike" in tl, "H2": "OOMKilled" in tl or "Memory Spike" in tl,
             "H3": recent_deploy or "Exception Burst" in tl, "H4": "Dependency Error" in tl,
             "H5": "Evicted" in tl or "Node Pressure" in tl, "H6": "Config Error" in tl}
+    trig.update(extra_hypotheses.triggers(tl))
     hyps = [Hypothesis(id=h, description=CATALOG[h][0].format(svc=svc), confidence=PRIOR,
                        expected_symptoms=CATALOG[h][2]) for h, on in trig.items() if on]
     rca["trail"].append(f"[hypotheses] generated {[h.id for h in hyps]} (others had no trigger evidence)")
@@ -681,6 +702,19 @@ K8S_GAP = {
 }
 
 
+extra_hypotheses.register(globals())
+
+
+def _refine_actions(hid, actions, rca, blamed):
+    """A bad image tag is fixed by rolling back, not by editing config."""
+    by_pod = rca["findings"]["by_pod"]
+    bad_image = any(by_pod.get(n, {}).get("categories", {}).get("imagepull") for n in blamed)
+    if hid == "H6" and bad_image and "Deploy" in rca["timeline"]:
+        app = next((p["app"] for p in rca["pods"] if p["name"] in blamed), rca["scope"]["service"])
+        return [{"action": "rollback_config", "target": app, "rationale": "new image cannot be pulled"}]
+    return actions
+
+
 def rca_consensus_node(state: CognitiveState):
     hyps = state.get("active_hypotheses", [])
     raw = dict(state.get("raw_signals", {}) or {})
@@ -716,7 +750,7 @@ def rca_consensus_node(state: CognitiveState):
         "hypothesis_id": top.id,
         "do_not_do": DO_NOT_DO.get(top.id, []),
         "k8s_gap": K8S_GAP.get(top.id),
-        "blast_radius": {"victims": [rca["scope"]["service"]] if top.id == "H4" else [], "edges": {}},
+        "blast_radius": {"victims": [rca["scope"]["service"]] if top.id in ("H4", "H10") else [], "edges": {}},
         "blamed": [_pod_card(rca["pods"], n) for n in h["blamed"]],
         "patient_zero": rca["findings"]["patient_zero"],
         "evidence_for": [t for d, t in h["checks"] if d > 0],
@@ -725,7 +759,8 @@ def rca_consensus_node(state: CognitiveState):
                        "why_not": [t for d, t in ver[x.id]["checks"] if d < 0][:2]} for x in ranked if x.id != top.id],
         "causal_chain": rca["causal_graph"] if "causal_graph" in rca else state.get("causal_graph"),
         "timeline": {k: _iso(v["ts"]) for k, v in sorted(rca["timeline"].items(), key=lambda kv: kv[1]["ts"])},
-        "recommended_actions": _actions(top.id, rca["scope"]["service"], h["blamed"], rca["pods"], rca["timeline"]),
+        "recommended_actions": _refine_actions(
+            top.id, _actions(top.id, rca["scope"]["service"], h["blamed"], rca["pods"], rca["timeline"]), rca, h["blamed"]),
         "llm_assisted": llm_note, "trail": rca["trail"]}
     return {"root_cause_declared": root, "escalation_flag": escalate, "escalation_reason": reason,
             "raw_signals": {**raw, "rca_report": report}}
