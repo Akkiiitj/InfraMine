@@ -1,5 +1,6 @@
 import json
 import os
+import subprocess
 import urllib.parse
 import urllib.request
 
@@ -38,6 +39,23 @@ def _recovery_state(raw):
     rec = dict((raw or {}).get("recovery", {}))
     rec["trail"] = list(rec.get("trail", []))
     return rec
+
+
+def _run_kubectl(args, timeout=60):
+    return subprocess.run(
+        ["kubectl", *args],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def _target_namespace(raw: dict) -> str:
+    return (
+        ((raw.get("k8s") or {}).get("namespace"))
+        or os.getenv("TARGET_NAMESPACE", "prod").strip()
+        or "prod"
+    )
 
 
 def _query_prom_metric(prom_url: str, query: str):
@@ -122,46 +140,96 @@ def kubernetes_executor_node(state: CognitiveState):
     rec = _recovery_state(raw)
     dry_run = state.get("dry_run_success", False)
     if not dry_run:
-        msg = "[kubernetes_executor] [SIMULATED] skipped execution due to failed dry-run"
+        msg = "[kubernetes_executor] skipped execution due to failed dry-run"
         print(f"[Recovery] {msg}")
         rec["executed_actions"] = []
         rec["trail"].append(msg)
         return {"execution_success": False, "raw_signals": {**raw, "recovery": rec}}
 
+    mode = os.getenv("PIPELINE_MODE", "fixture").strip().lower()
+    ns = _target_namespace(raw)
+    is_live = mode == "live"
+
     executed = []
     cluster_count = 0
     ticket_count = 0
+    all_ok = True
     for item in rec.get("planned_actions", []):
-        if item["action_type"] in NON_CLUSTER_ACTIONS:
+        atype = item["action_type"]
+        target = item["target"]
+        params = item["parameters"]
+
+        if atype in NON_CLUSTER_ACTIONS:
             ticket_count += 1
             executed.append({
-                "step": item["step"],
-                "action_type": item["action_type"],
-                "target": item["target"],
-                "parameters": item["parameters"],
+                "step": item["step"], "action_type": atype, "target": target,
+                "parameters": params,
                 "mode": "ticket_or_noop",
                 "status": "ticket_created",
-                "note": "Non-cluster follow-up action mapped to ticket / no-op.",
             })
-        else:
+            continue
+
+        if not is_live:
             cluster_count += 1
             executed.append({
-                "step": item["step"],
-                "action_type": item["action_type"],
-                "target": item["target"],
-                "parameters": item["parameters"],
+                "step": item["step"], "action_type": atype, "target": target,
+                "parameters": params,
                 "mode": "simulated",
                 "status": "simulated_success",
             })
+            continue
 
-    msg = (
-        f"[kubernetes_executor] [SIMULATED] simulated {cluster_count} cluster action(s), "
-        f"mapped {ticket_count} follow-up action(s) to ticket/no-op (no live Kubernetes cluster modified)"
-    )
-    print(f"[Recovery] {msg}")
+        cmd = None
+        if atype == "RESTART":
+            cmd = ["rollout", "restart", f"deployment/{target}", "-n", ns]
+        elif atype == "SCALE_UP":
+            replicas = int(params.get("replicas", 2))
+            cmd = ["scale", f"deployment/{target}", f"--replicas={replicas}", "-n", ns]
+        elif atype == "ROLLBACK":
+            cmd = ["rollout", "undo", f"deployment/{target}", "-n", ns]
+
+        if cmd is None:
+            ticket_count += 1
+            executed.append({
+                "step": item["step"], "action_type": atype, "target": target,
+                "parameters": params, "mode": "ticket_or_noop",
+                "status": "unsupported_in_live_v1",
+            })
+            continue
+
+        cluster_count += 1
+        try:
+            r = _run_kubectl(cmd)
+            ok = r.returncode == 0
+            if not ok:
+                all_ok = False
+            executed.append({
+                "step": item["step"], "action_type": atype, "target": target,
+                "parameters": params, "mode": "live",
+                "cmd": f"kubectl {' '.join(cmd)}",
+                "status": "success" if ok else "failed",
+                "stdout": r.stdout.strip(), "stderr": r.stderr.strip(),
+            })
+            rec["trail"].append(
+                f"[kubernetes_executor] [LIVE] kubectl {' '.join(cmd)} -> "
+                f"{'OK' if ok else 'FAIL: ' + r.stderr.strip()}"
+            )
+        except Exception as e:
+            all_ok = False
+            executed.append({
+                "step": item["step"], "action_type": atype, "target": target,
+                "parameters": params, "mode": "live", "status": "error",
+                "stderr": str(e),
+            })
+            rec["trail"].append(f"[kubernetes_executor] [LIVE] error executing {atype}: {e}")
+
     rec["executed_actions"] = executed
-    rec["trail"].append(msg)
-    return {"execution_success": True, "raw_signals": {**raw, "recovery": rec}}
+    if not is_live:
+        rec["trail"].append(
+            f"[kubernetes_executor] [SIMULATED] simulated {cluster_count} cluster action(s), "
+            f"mapped {ticket_count} follow-up action(s) to ticket/no-op"
+        )
+    return {"execution_success": all_ok, "raw_signals": {**raw, "recovery": rec}}
 
 
 def recovery_verifier_node(state: CognitiveState):
@@ -171,24 +239,28 @@ def recovery_verifier_node(state: CognitiveState):
     opt_report = raw.get("opt_report") or {}
     criteria = opt_report.get("success_criteria", "service metrics stabilize")
 
-    mode = os.getenv("PIPELINE_MODE", "fixture").lower()
+    mode = os.getenv("PIPELINE_MODE", "fixture").strip().lower()
+    ns = _target_namespace(raw)
+    target = raw.get("service") or os.getenv("TARGET_SERVICE", "inference-service")
     prom_url = os.getenv("PROMETHEUS_URL", "").strip()
     verified = exec_success
 
-    if exec_success and mode == "live" and prom_url:
+    if exec_success and mode == "live":
+        r = _run_kubectl(
+            ["rollout", "status", f"deployment/{target}", "-n", ns, "--timeout=60s"],
+            timeout=70,
+        )
+        pods_ready = r.returncode == 0
         mem_val = _query_prom_metric(
             prom_url,
             "1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)",
+        ) if prom_url else None
+        mem_ok = True if mem_val is None else mem_val < 0.85
+        verified = pods_ready and mem_ok
+        msg = (
+            f"[recovery_verifier] [LIVE] deployment/{target} ready={pods_ready} "
+            f"mem_pressure={f'{mem_val:.3f}' if mem_val is not None else 'n/a'} -> verified={verified}"
         )
-        if mem_val is not None:
-            verified = mem_val < 0.85
-            msg = (
-                f"[recovery_verifier] checked live Prometheus memory_pressure={mem_val:.3f} "
-                f"against criteria ({criteria}) -> verified={verified}"
-            )
-        else:
-            verified = False
-            msg = f"[recovery_verifier] live Prometheus metric unavailable while verifying ({criteria})"
     else:
         msg = (
             f"[recovery_verifier] [SIMULATED] post-execution check passed ({criteria})"
@@ -218,7 +290,8 @@ def recovery_consensus_node(state: CognitiveState):
     verified = bool(state.get("verification_success", False))
     exec_success = bool(state.get("execution_success", False))
 
-    status = "SUCCESS_SIMULATED" if verified else "FAILED_ROLLBACK_REQUIRED"
+    is_live = os.getenv("PIPELINE_MODE", "fixture").strip().lower() == "live"
+    status = ("SUCCESS_LIVE" if is_live else "SUCCESS_SIMULATED") if verified else "FAILED_ROLLBACK_REQUIRED"
     consensus_state = "resolved" if verified else "failed_rollback_required"
     print(f"[Recovery] Consensus Reached - Incident Resolution Status: {status}")
 
@@ -236,8 +309,12 @@ def recovery_consensus_node(state: CognitiveState):
     rec["trail"].append(f"[consensus] status={status} consensus_state={consensus_state}")
     report = {
         "status": status,
-        "simulated": True,
-        "note": "Recovery execution is simulated for integration demo; no live cluster resources were modified.",
+        "simulated": not is_live,
+        "note": (
+            "Recovery executed live against Kubernetes."
+            if is_live
+            else "Recovery execution is simulated for integration demo; no live cluster resources were modified."
+        ),
         "strategy_id": plan.get("strategy_id") if plan else None,
         "planned_actions": rec.get("planned_actions", []),
         "executed_actions": rec.get("executed_actions", []),

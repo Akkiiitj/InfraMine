@@ -68,6 +68,10 @@ def _target_namespace() -> str:
     return os.getenv("TARGET_NAMESPACE", "prod").strip() or "prod"
 
 
+def _target_service() -> str:
+    return os.getenv("TARGET_SERVICE", "inference-service").strip() or "inference-service"
+
+
 def _to_plain(obj: Any) -> Any:
     """Recursively convert Pydantic models and nested containers to JSON-safe primitives."""
     if hasattr(obj, "model_dump"):
@@ -102,7 +106,7 @@ def build_initial_state(
     elif _pipeline_mode() == "live":
         signals = ClusterAPI.snapshot(
             namespace=_target_namespace(),
-            service="inference-service",
+            service=_target_service(),
         )
     else:
         signals = traffic_surge_incident()
@@ -491,7 +495,7 @@ def recover(request: IncidentRequest):
             actions=[
                 AtomicAction(
                     action_type="SCALE_UP",
-                    target="inference-service",
+                    target=_target_service(),
                     parameters={"action": "scale_out", "current": 3, "replicas": 5},
                 )
             ],

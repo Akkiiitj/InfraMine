@@ -46,6 +46,7 @@ WEIGHTS = {
     "Change-Correlated Anomaly": 0.30,
     "TTF<30m": 0.80,
     "TTF<120m": 0.40,
+    "Pod Unhealthy / Restarting": 0.82,
 }
 
 
@@ -243,6 +244,16 @@ def pattern_detector_node(state: CognitiveState):
         patterns.append("Change-Correlated Anomaly")
         _note(a, "pattern", f"deploy {d.get('service')}@{d.get('version')} "
                             f"{int((now - d['ts'])/60)}m ago precedes anomaly")
+
+    # --- k8s pod-health signal: catches Krkn pod-kill / OOM / CrashLoop ---
+    k8s_pods = (raw.get("k8s") or {}).get("pods", [])
+    bad_pods = [
+        p["name"] for p in k8s_pods
+        if not p.get("ready") or p.get("restarts", 0) > 0
+    ]
+    if bad_pods:
+        patterns.append("Pod Unhealthy / Restarting")
+        _note(a, "pattern", f"unhealthy or restarted pods detected: {bad_pods}")
 
     print(f"[Monitoring] Pattern Detector found: {patterns}")
     return {"active_patterns": patterns, "raw_signals": {**raw, "analysis": a}}
